@@ -100,6 +100,22 @@ service cloud.firestore {
           && request.resource.data.totalAv == u.get('totalAvaliacoes', 0);
     }
 
+    // passageiro cancela um pedido aceito (RF07) e devolve exatamente uma vaga.
+    // "vagaDevolvidaPor" aponta o pedido; ele precisa estar aceito antes do batch
+    // e cancelado depois, então a mesma vaga não pode ser devolvida duas vezes.
+    function vagaDevolvida(rideId) {
+      let reqId = request.resource.data.vagaDevolvidaPor;
+      let antes = get(doc('requests', reqId)).data;
+      let depois = getAfter(doc('requests', reqId)).data;
+      return so(['vagasDisponiveis', 'vagaDevolvidaPor'])
+          && request.resource.data.vagasDisponiveis == resource.data.vagasDisponiveis + 1
+          && vagasOk()
+          && antes.passageiroId == request.auth.uid
+          && antes.rideId == rideId
+          && antes.status == 'aceita'
+          && depois.status == 'cancelada';
+    }
+
     match /rides/{id} {
       allow read: if logado();
 
@@ -112,13 +128,15 @@ service cloud.firestore {
                          == get(doc('users', request.auth.uid)).data.get('totalAvaliacoes', 0);
 
       // só o motorista altera a carona (incluindo vagas);
-      // a nota só muda por sincronização com o perfil.
+      // a nota só muda por sincronização com o perfil;
+      // o passageiro só devolve a própria vaga ao cancelar um pedido aceito.
       allow update: if logado() && (
                        (resource.data.motoristaId == request.auth.uid
                           && request.resource.data.motoristaId == resource.data.motoristaId
                           && !mexeEm(['notaMotorista', 'totalAv'])
                           && vagasOk())
-                    || notaSincronizada());
+                    || notaSincronizada()
+                    || vagaDevolvida(id));
 
       allow delete: if logado() && resource.data.motoristaId == request.auth.uid;
     }
