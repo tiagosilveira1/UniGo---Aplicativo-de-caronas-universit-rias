@@ -1,0 +1,243 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------------------------------------------------------------
+    // Funções auxiliares
+    // ---------------------------------------------------------------
+
+    // o domínio institucional é exigido em TODA operação,
+    // não só no cadastro. Uma conta Gmail verificada não acessa nada.
+    function dominioOk() {
+      return request.auth.token.email.lower().matches(
+        '[a-z0-9._+-]+@(mackenzista\\.com\\.br|mackenzie\\.br|maua\\.br|unifesp\\.br|fiap\\.com\\.br|unesp\\.br|usp\\.br|fei\\.edu\\.br)');
+    }
+    function logado() {
+      return request.auth != null && request.auth.token.email_verified == true && dominioOk();
+    }
+
+    function so(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys); }
+    function mexeEm(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasAny(keys); }
+
+    function doc(colecao, id) { return /databases/$(database)/documents/$(colecao)/$(id); }
+
+    // há bloqueio em qualquer direção entre os dois usuários (RF20)
+    function bloqueio(a, b) {
+      return exists(doc('blocks', a + '_' + b)) || exists(doc('blocks', b + '_' + a));
+    }
+
+    // perfil de administrador, que analisa as denúncias (RF19): definido só pelo console do Firebase
+    function admin() {
+      return logado() && get(doc('users', request.auth.uid)).data.get('admin', false) == true;
+    }
+
+    // campos de reputação: ninguém escreve "na mão", só via avaliação validada
+    function camposNota() { return ['somaNotas', 'totalAvaliacoes', 'notaMedia', 'ultimaAvaliacaoId']; }
+
+    // status em que o pedido pode ser avaliado.
+    function statusAvaliavel() { return ['aceita', 'concluida']; }
+
+    // limite de sanidade para vagas
+    function vagasOk() {
+      let v = request.resource.data.get('vagasDisponiveis', 0);
+      return v is int && v >= 0 && v <= 6;
+    }
+
+    // ---------------------------------------------------------------
+    // Usuários (RF01, RF02, RF05, RF08 e reputação do RF11)
+    // ---------------------------------------------------------------
+
+    // a média só muda junto com a criação de uma avaliação
+    // os números precisam bater com a nota dada.
+    // conferimos notaMedia * total ≈ soma.
+    function agregadoValido(id) {
+      let novo = request.resource.data;
+      let antigo = resource.data;
+      let rid = novo.ultimaAvaliacaoId;
+      let av = getAfter(doc('ratings', rid)).data;
+      return so(camposNota())
+          && !exists(doc('ratings', rid))
+          && av.paraId == id
+          && novo.totalAvaliacoes == antigo.get('totalAvaliacoes', 0) + 1
+          && novo.somaNotas == antigo.get('somaNotas', 0) + av.nota
+          && math.abs(novo.notaMedia * novo.totalAvaliacoes - novo.somaNotas) < 0.01;
+    }
+
+    match /users/{id} {
+      allow read: if logado();
+
+      // criado logo após o cadastro, antes da verificação do e-mail
+      allow create: if request.auth != null && request.auth.uid == id
+                    && dominioOk()
+                    && !request.resource.data.keys().hasAny(['admin', 'ultimaAvaliacaoId'])
+                    && request.resource.data.get('totalAvaliacoes', 0) == 0
+                    && request.resource.data.get('somaNotas', 0) == 0
+                    && request.resource.data.get('notaMedia', 0) == 0;
+
+      // o próprio usuário edita o perfil, mas nunca "admin" nem a reputação
+      allow update: if logado() && (
+                       (request.auth.uid == id && !mexeEm(['admin']) && !mexeEm(camposNota()))
+                    || agregadoValido(id));
+
+      // LGPD: direito de eliminação
+      allow delete: if logado() && request.auth.uid == id;
+
+      // dados pessoais (telefone etc.) ficam aqui, visíveis só ao dono
+      match /privado/{docId} {
+        allow read, write: if logado() && request.auth.uid == id;
+      }
+    }
+
+    // ---------------------------------------------------------------
+    // Caronas (RF09, RF10, RF12)
+    // ---------------------------------------------------------------
+
+    // a nota copiada na carona tem que ser igual à do perfil (após o batch)
+    function notaSincronizada() {
+      let u = getAfter(doc('users', resource.data.motoristaId)).data;
+      return so(['notaMotorista', 'totalAv'])
+          && request.resource.data.notaMotorista == u.get('notaMedia', 0)
+          && request.resource.data.totalAv == u.get('totalAvaliacoes', 0);
+    }
+
+    match /rides/{id} {
+      allow read: if logado();
+
+      allow create: if logado()
+                    && request.resource.data.motoristaId == request.auth.uid
+                    && vagasOk()
+                    && request.resource.data.get('notaMotorista', 0)
+                         == get(doc('users', request.auth.uid)).data.get('notaMedia', 0)
+                    && request.resource.data.get('totalAv', 0)
+                         == get(doc('users', request.auth.uid)).data.get('totalAvaliacoes', 0);
+
+      // só o motorista altera a carona (incluindo vagas);
+      // a nota só muda por sincronização com o perfil.
+      allow update: if logado() && (
+                       (resource.data.motoristaId == request.auth.uid
+                          && request.resource.data.motoristaId == resource.data.motoristaId
+                          && !mexeEm(['notaMotorista', 'totalAv'])
+                          && vagasOk())
+                    || notaSincronizada());
+
+      allow delete: if logado() && resource.data.motoristaId == request.auth.uid;
+    }
+
+    // ---------------------------------------------------------------
+    // Pedidos de carona (RF06, RF07, RF12, RF14)
+    // ---------------------------------------------------------------
+
+    function idsIntactos() {
+      return request.resource.data.passageiroId == resource.data.passageiroId
+          && request.resource.data.motoristaId == resource.data.motoristaId
+          && request.resource.data.get('rideId', null) == resource.data.get('rideId', null);
+    }
+
+    match /requests/{id} {
+      allow read: if logado() && (resource.data.passageiroId == request.auth.uid
+                               || resource.data.motoristaId == request.auth.uid);
+
+      // o pedido aponta para uma carona real, do motorista
+      // informado, com vaga, e ninguém pede carona a si mesmo.
+      allow create: if logado()
+                    && request.resource.data.passageiroId == request.auth.uid
+                    && request.resource.data.motoristaId != request.auth.uid
+                    && request.resource.data.status == 'pendente'
+                    && get(doc('rides', request.resource.data.rideId)).data.motoristaId
+                         == request.resource.data.motoristaId
+                    && get(doc('rides', request.resource.data.rideId)).data.vagasDisponiveis > 0
+                    && !bloqueio(request.auth.uid, request.resource.data.motoristaId);
+
+      // cada lado só faz as transições que lhe cabem;
+      // os IDs do pedido nunca mudam.
+      //   motorista: aceita, recusa, cancela, conclui (aceitar exige não haver bloqueio)
+      //   passageiro: só cancela
+      allow update: if logado() && idsIntactos() && (
+          (resource.data.motoristaId == request.auth.uid
+             && (request.resource.data.status == resource.data.status
+                 || request.resource.data.status in ['recusada', 'cancelada', 'concluida']
+                 || (request.resource.data.status == 'aceita'
+                     && !bloqueio(resource.data.passageiroId, resource.data.motoristaId))))
+       || (resource.data.passageiroId == request.auth.uid
+             && (request.resource.data.status == resource.data.status
+                 || request.resource.data.status == 'cancelada')));
+
+      // Chat (RF18): só os dois participantes, com a carona aceita e sem bloqueio
+      match /messages/{mid} {
+        function pedido() { return get(doc('requests', id)).data; }
+        function participa() { return request.auth.uid in [pedido().passageiroId, pedido().motoristaId]; }
+        allow read: if logado() && participa();
+        allow create: if logado() && participa() && pedido().status == 'aceita'
+                      && request.resource.data.deId == request.auth.uid
+                      && request.resource.data.texto is string
+                      && request.resource.data.texto.size() > 0
+                      && request.resource.data.texto.size() <= 1000
+                      && !bloqueio(pedido().passageiroId, pedido().motoristaId);
+      }
+    }
+
+    // ---------------------------------------------------------------
+    // Avaliações (RF11)
+    // ---------------------------------------------------------------
+
+    // só avalia quem participou do pedido, e só o outro lado.
+    // O id do documento é "{pedidoId}_{quemAvalia}": uma avaliação por
+    // pessoa por pedido (criar de novo no mesmo id seria update, que é negado).
+    function avaliacaoValida(r) {
+      let p = get(doc('requests', r.pedidoId)).data;
+      return p.status in statusAvaliavel()
+          && request.auth.uid in [p.passageiroId, p.motoristaId]
+          && r.paraId in [p.passageiroId, p.motoristaId]
+          && r.paraId != request.auth.uid;
+    }
+
+    match /ratings/{rid} {
+      allow read: if false;
+      allow create: if logado()
+                    && request.resource.data.deId == request.auth.uid
+                    && request.resource.data.nota is int
+                    && request.resource.data.nota >= 1 && request.resource.data.nota <= 5
+                    && rid == request.resource.data.pedidoId + '_' + request.auth.uid
+                    && avaliacaoValida(request.resource.data);
+    }
+
+    // ---------------------------------------------------------------
+    // Notificações (RF17)
+    // ---------------------------------------------------------------
+
+    match /notifications/{id} {
+      allow read: if logado() && resource.data.paraId == request.auth.uid;
+      // não dá para notificar a si mesmo nem quem tem bloqueio
+      allow create: if logado()
+                    && request.resource.data.deId == request.auth.uid
+                    && request.resource.data.paraId is string
+                    && request.resource.data.paraId != request.auth.uid
+                    && !bloqueio(request.auth.uid, request.resource.data.paraId);
+      allow update: if logado() && resource.data.paraId == request.auth.uid && so(['lida']);
+    }
+
+    // ---------------------------------------------------------------
+    // Denúncias (RF19): qualquer usuário cria; administradores analisam
+    // ---------------------------------------------------------------
+
+    match /reports/{id} {
+      allow read: if admin();
+      allow create: if logado() && request.resource.data.deId == request.auth.uid
+                    && request.resource.data.contraId != request.auth.uid
+                    && request.resource.data.status == 'aberta';
+      allow update: if admin() && so(['status', 'analisadoPor', 'analisadoEm']);
+    }
+
+    // ---------------------------------------------------------------
+    // Bloqueios (RF20): id do documento = "{quemBloqueia}_{quemFoiBloqueado}"
+    // ---------------------------------------------------------------
+
+    match /blocks/{id} {
+      allow read: if logado() && resource.data.blockerId == request.auth.uid;
+      allow create: if logado() && request.resource.data.blockerId == request.auth.uid
+                    && request.resource.data.blockedId != request.auth.uid
+                    && id == request.auth.uid + '_' + request.resource.data.blockedId;
+      allow delete: if logado() && resource.data.blockerId == request.auth.uid;
+    }
+  }
+}
